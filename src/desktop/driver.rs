@@ -535,6 +535,34 @@ impl<D: Driver> Action<'_, D> {
         Ok(())
     }
 
+    /// Preflight validates the intended anchor, but a button press lands
+    /// wherever the cursor actually is. Read the cursor back before
+    /// pressing: a move that did not land (DPI mapping, a hook delaying
+    /// the motion, the user nudging the mouse) must not become a click
+    /// somewhere else that still reports success. Calm pacing never
+    /// retries, so it cannot fight the user for the cursor; other pacing
+    /// re-aims once, and the takeover interrupt still wins via check().
+    fn ensure_cursor_at(&self, target: (i32, i32)) -> Result<(), DesktopError> {
+        let at_target = |driver: &D| -> Result<Option<bool>, DesktopError> {
+            Ok(driver.pointer()?.map(|(x, y, ..)| {
+                f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1))) < 3.0
+            }))
+        };
+        match at_target(self.driver)? {
+            Some(true) => Ok(()),
+            // No pointer readback on this backend: nothing to verify.
+            None if self.pacing != ActionPacing::Calm => Ok(()),
+            Some(false) if self.pacing != ActionPacing::Calm => {
+                self.motion(target)?;
+                match at_target(self.driver)? {
+                    Some(true) | None => Ok(()),
+                    Some(false) => Err(DesktopError::Cancelled),
+                }
+            }
+            _ => Err(DesktopError::Cancelled),
+        }
+    }
+
     async fn wait_until(&self, deadline: Instant) -> Result<(), DesktopError> {
         tokio::select! {
             biased;
@@ -660,23 +688,19 @@ impl<D: Driver> Action<'_, D> {
                 let target = target_pixel(*point)?;
                 self.glide_to(id, target, &monitors).await?;
                 tokio::task::yield_now().await;
+                // Chromium-class renderers coalesce very short presses;
+                // keep the button down long enough to register as a click
+                // rather than a hover flicker.
                 let (hover, hold) = match self.pacing {
                     ActionPacing::Calm => (300, 32),
-                    ActionPacing::Standard => (24, 16),
-                    ActionPacing::Fast => (4, 4),
+                    ActionPacing::Standard => (24, 32),
+                    ActionPacing::Fast => (4, 10),
                 };
                 let mut next_press = Instant::now() + Duration::from_millis(hover);
                 for i in 1..=*count {
                     self.wait_until(next_press).await?;
                     self.resolve_current(id)?;
-                    if self.pacing == ActionPacing::Calm
-                        && !self.driver.pointer()?.is_some_and(|(x, y, ..)| {
-                            f64::from(x.abs_diff(target.0)).hypot(f64::from(y.abs_diff(target.1)))
-                                < 3.0
-                        })
-                    {
-                        return Err(DesktopError::Cancelled);
-                    }
+                    self.ensure_cursor_at(target)?;
                     self.preflight().await?;
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
@@ -692,6 +716,7 @@ impl<D: Driver> Action<'_, D> {
                 let from = target_pixel(*from)?;
                 let to = target_pixel(*to)?;
                 self.glide_to(id, from, &monitors).await?;
+                self.ensure_cursor_at(from)?;
                 self.preflight().await?;
                 self.set_at(Held::Button(*button), true, Some(from))?;
                 self.travel(id, from, to, &monitors).await?;
@@ -730,6 +755,18 @@ impl<D: Driver> Action<'_, D> {
                     self.set(Held::Key(key.clone()), true)?;
                     tokio::task::yield_now().await;
                 }
+                // A down/up pair in the same instant is dropped by some
+                // Chromium fields (Enter/Backspace with no visible
+                // effect) even though the same pair works in native
+                // editors. Hold the chord briefly, like a real keypress;
+                // on cancellation the error path releases every key.
+                let hold = match self.pacing {
+                    ActionPacing::Calm => 50,
+                    ActionPacing::Standard => 30,
+                    ActionPacing::Fast => 10,
+                };
+                self.wait_until(Instant::now() + Duration::from_millis(hold))
+                    .await?;
                 for key in chord.iter().rev() {
                     self.set(Held::Key(key.clone()), false)?;
                 }
@@ -1245,5 +1282,96 @@ mod tests {
                 ("button_at", MouseButton::Left, false, Some(to)),
             ]
         );
+    }
+
+    #[derive(Clone)]
+    struct MisplacedCursor {
+        desktop: FakeDesktop,
+        cursor: Arc<Mutex<(i32, i32)>>,
+        moves_land: bool,
+        buttons: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl Driver for MisplacedCursor {
+        fn core(&self) -> &DesktopCore {
+            self.desktop.core()
+        }
+        fn monitors(&self) -> Result<Vec<MonitorInfo>, DesktopError> {
+            self.desktop.monitors()
+        }
+        fn capture(&self, bounds: Rect) -> Result<RgbaImage, DesktopError> {
+            self.desktop.capture(bounds)
+        }
+        fn active_window(
+            &self,
+            _: &[String],
+        ) -> Result<Option<(WindowInfo, WindowIdentity)>, DesktopError> {
+            Ok(None)
+        }
+        fn pointer(&self) -> Result<Option<(i32, i32, bool, bool)>, DesktopError> {
+            let (x, y) = *self.cursor.lock().unwrap();
+            Ok(Some((x, y, false, false)))
+        }
+        fn move_to(&self, x: i32, y: i32) -> Result<(), DesktopError> {
+            if self.moves_land {
+                *self.cursor.lock().unwrap() = (x, y);
+            }
+            Ok(())
+        }
+        fn button(&self, _: MouseButton, pressed: bool) -> Result<(), DesktopError> {
+            self.buttons.lock().unwrap().push(pressed);
+            Ok(())
+        }
+        fn wheel(&self, _: i32) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn key(&self, _: &str, _: bool) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        async fn type_text(&self, _: &str) -> Result<(), DesktopError> {
+            unreachable!()
+        }
+        fn input_events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>> {
+            unreachable!()
+        }
+        fn caps(&self) -> Capabilities {
+            self.desktop.caps()
+        }
+    }
+
+    #[tokio::test]
+    async fn click_refuses_to_press_when_the_cursor_never_reaches_the_target() {
+        let click = || Primitive::Click {
+            point: NormPoint { x: 0.5, y: 0.5 },
+            button: MouseButton::Left,
+            count: 1,
+        };
+        // Moves report success but the cursor stays in the corner: the
+        // press must not fire at the wrong place and report success.
+        let stuck = MisplacedCursor {
+            desktop: FakeDesktop::new(),
+            cursor: Arc::new(Mutex::new((0, 0))),
+            moves_land: false,
+            buttons: Arc::default(),
+        };
+        let frame = stuck.observe(CaptureRequest::default()).await.unwrap();
+        assert!(
+            stuck
+                .apply(frame.observation_id, click(), CancellationToken::new())
+                .await
+                .is_err()
+        );
+        assert!(stuck.buttons.lock().unwrap().is_empty());
+
+        let landing = MisplacedCursor {
+            moves_land: true,
+            ..stuck.clone()
+        };
+        let frame = landing.observe(CaptureRequest::default()).await.unwrap();
+        landing
+            .apply(frame.observation_id, click(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(*landing.buttons.lock().unwrap(), vec![true, false]);
     }
 }
