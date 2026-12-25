@@ -1380,6 +1380,7 @@ impl Owner {
             },
             policy: self.policy.clone(),
             pacing: self.config.pacing,
+            require_local_confirmation: self.config.require_local_confirmation,
             post_action: PostAction::Automatic,
             entry: None,
             verify: self.models.verify.clone(),

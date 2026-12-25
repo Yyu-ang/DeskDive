@@ -84,6 +84,7 @@ Under `[control]`:
   - `"quick"`: minimal pause before clicking.
   - `"standard"` (default): balanced human-readable motion.
   - `"calm"`: adds a `300 ms` pre-click guard; user pointer movement past the guard threshold (`3 px` observed on 2x macOS) cancels the click cleanly.
+- `require_local_confirmation`: `true` by default. In `"standard"` mode, risky actions (Enter/Backspace/Delete, destructive labels, shell-like text, destructive node clicks) pause at the local `Confirm` card. Set it to `false` only on your own machine if you accept unreviewed input: those actions then run without the card. It does not weaken `"step_confirm"` (which still confirms every step), explicit `[policy]` decisions, protected-entry hard blocks, physical takeover pause, or double-Escape stop.
 - `max_hold_ms`: default `250`, allowed range `1` to `1000`. Bounds any `Bounded Hold` gesture before unconditional release.
 - `unknown_text_focus`: `"block"` (default) or `"confirm"`. On macOS, `"confirm"` allows a named single-operation approval prompt only when both accessibility queries return `kAXErrorNoValue` (`-25212`) for the same stable foreground application and window. Secure input, secure fields, and query errors always block.
 - `interrupt_on_external_input`: `false` by default. When enabled, external injected input may pause or trigger double-Escape, never approve confirmations, send F8 pointing, or restore monitor health.

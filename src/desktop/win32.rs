@@ -475,6 +475,19 @@ impl Driver for Win32Desktop {
     }
 
     async fn type_text(&self, text: &str) -> Result<(), DesktopError> {
+        if win32_plan::text_needs_clipboard(text) {
+            // Paste non-ASCII (e.g. Chinese) via the clipboard: VK_PACKET
+            // input is garbled by some Qt/Chromium fields. paste_text
+            // blocks until the target actually takes the offered text
+            // (Chromium reads the clipboard asynchronously) and restores
+            // the previous clipboard text itself, so it runs off the
+            // async runtime; cancellation cannot strand the clipboard
+            // because the blocking task still completes the restore.
+            let text = text.to_owned();
+            return tokio::task::spawn_blocking(move || input::paste_text(&text))
+                .await
+                .map_err(|error| DesktopError::Backend(error.to_string()))?;
+        }
         for (index, ch) in text.chars().enumerate() {
             if index > 0 {
                 tokio::time::sleep(TEXT_CHAR_GAP).await;

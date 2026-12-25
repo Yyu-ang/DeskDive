@@ -55,6 +55,7 @@ pub(super) struct Work {
     pub semantic: Option<Arc<SemanticBinding>>,
     pub policy: Arc<execution::Policy>,
     pub pacing: ActionPacing,
+    pub require_local_confirmation: bool,
     pub post_action: PostAction,
     pub entry: Option<TextEntryEvidence>,
     pub desktop: Arc<dyn DesktopBackend>,
@@ -342,16 +343,23 @@ impl Work {
                 "Desktop input disabled".into(),
             ));
         }
-        self.apply_edge(id, primitive, None, self.ctx.deadline)
+        self.apply_edge(id, primitive, None, self.ctx.deadline, true)
             .await
     }
 
+    /// `check_target` is false only for repeat presses of a multi-click
+    /// whose first press already passed preflight at the same anchor: the
+    /// first click legitimately changes the pinned scene (activation,
+    /// selection), so re-checking it would refuse press 2+ as stale_target
+    /// and break the double-click. The gesture stays bounded by the
+    /// trajectory click-interval deadline and cancellation checks.
     pub(super) async fn apply_edge(
         &self,
         id: u64,
         primitive: Primitive,
         press: Option<NormPoint>,
         deadline: Instant,
+        check_target: bool,
     ) -> Result<Receipt, ControlError> {
         use DispatchDisposition::*;
         let a = self.attempt.as_ref().ok_or(ControlError::Unavailable)?;
@@ -418,7 +426,7 @@ impl Work {
             )
             .await?;
         }
-        let pin = if release || sampled_move {
+        let pin = if release || sampled_move || !check_target {
             None
         } else {
             Some(self.preflight(frame, anchor).await?)

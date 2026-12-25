@@ -266,6 +266,10 @@ impl DesktopBackend for ActionFeedback {
         self.desktop.text_entry_evidence()
     }
 
+    fn click_count(&self, index: u8) {
+        self.desktop.click_count(index);
+    }
+
     fn binding(&self) -> SurfaceBinding {
         self.desktop.binding()
     }

@@ -469,6 +469,500 @@ mod native {
         send(unicode_pairs(ch, &mut [INPUT::default(); 4]))
     }
 
+    // Clipboard paste for non-ASCII text. VK_PACKET (KEYEVENTF_UNICODE)
+    // input is garbled or dropped by some Qt/Chromium fields, while a
+    // CF_UNICODETEXT paste is delivered verbatim. The previous clipboard
+    // text is restored afterwards; non-text clipboard contents (images,
+    // files) cannot be preserved and are replaced.
+    //
+    // The text is offered with delayed rendering (SetClipboardData with a
+    // NULL handle) from a dedicated owner window. Chromium reads the
+    // clipboard asynchronously across processes, so restoring after a
+    // fixed short pause can empty the clipboard before the browser ever
+    // reads it: the paste then inserts nothing while the action still
+    // reports success. Delayed rendering turns consumption into an
+    // observable event (WM_RENDERFORMAT): restore only after the target
+    // has actually taken the text, and fail honestly if nobody does.
+    use windows_sys::Win32::{
+        Foundation::{ERROR_CLASS_ALREADY_EXISTS, GlobalFree},
+        System::{
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+                SetClipboardData,
+            },
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+        },
+    };
+
+    fn open_clipboard(owner: HWND) -> Result<(), DesktopError> {
+        // Another process may hold the clipboard briefly.
+        for attempt in 0..20 {
+            if unsafe { OpenClipboard(owner) } != 0 {
+                return Ok(());
+            }
+            if attempt + 1 < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err(backend(io::Error::last_os_error()))
+    }
+
+    /// Caller must hold the clipboard open.
+    fn read_clipboard_text() -> Option<Vec<u16>> {
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.into()) } == 0 {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT.into()) };
+        if handle.is_null() {
+            return None;
+        }
+        let size = unsafe { GlobalSize(handle) };
+        let ptr = unsafe { GlobalLock(handle) } as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let units = unsafe { std::slice::from_raw_parts(ptr, size / 2) };
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        let text = units[..end].to_vec();
+        unsafe { GlobalUnlock(handle) };
+        Some(text)
+    }
+
+    /// Caller must hold the clipboard open and have emptied it. On success
+    /// the system owns the allocation.
+    fn write_clipboard(format: u32, bytes: &[u8]) -> Result<(), DesktopError> {
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+        if handle.is_null() {
+            return Err(backend(io::Error::last_os_error()));
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *mut u8;
+        if ptr.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe { GlobalFree(handle) };
+            return Err(backend(error));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(handle);
+        }
+        if unsafe { SetClipboardData(format, handle) }.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe { GlobalFree(handle) };
+            return Err(backend(error));
+        }
+        Ok(())
+    }
+
+    fn write_clipboard_text(units: &[u16]) -> Result<(), DesktopError> {
+        let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+        for unit in units.iter().chain(std::iter::once(&0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        write_clipboard(CF_UNICODETEXT.into(), &bytes)
+    }
+
+    /// Keep pasted text out of clipboard history, cloud clipboard, and
+    /// monitor processing. Best effort: unknown formats are ignored.
+    fn exclude_from_clipboard_history() {
+        for name in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ] {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+            if format != 0 {
+                let _ = write_clipboard(format, &0u32.to_le_bytes());
+            }
+        }
+    }
+
+    /// One delayed-rendering offer. Lives on the thread that owns the
+    /// clipboard window and pumps its messages, which is also the thread
+    /// WM_RENDERFORMAT is delivered to.
+    struct PasteOffer {
+        units: Vec<u16>,
+        rendered: bool,
+        destroyed: bool,
+    }
+
+    thread_local! {
+        static PASTE_OFFER: RefCell<Option<PasteOffer>> = const { RefCell::new(None) };
+    }
+
+    // How long to wait for the target to take the offered text before
+    // reporting the paste as not applied, and how long to keep the text
+    // in place after it was taken so the target can finish inserting it
+    // (and request any synthesized format) before restoration.
+    const PASTE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1500);
+    const PASTE_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
+    // If something materializes the offer before Ctrl+V (a clipboard
+    // monitor or rdpclip that ignores the exclusion formats), that render
+    // must not be mistaken for the target consuming the paste. Give such
+    // a reader a short settle window to reveal itself, then re-offer the
+    // delayed rendering so consumption becomes observable again. Only if
+    // every re-offer is materialized early is the paste unverifiable:
+    // keep the text available this long after the chord (well past
+    // Chromium's async clipboard read) and report it as unverified
+    // instead of a false success.
+    const PASTE_MONITOR_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
+    const PASTE_REOFFER_ATTEMPTS: usize = 3;
+    const PASTE_MATERIALIZED_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+
+    unsafe extern "system" fn paste_owner_proc(
+        hwnd: HWND,
+        msg: u32,
+        wp: WPARAM,
+        lp: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_RENDERFORMAT => {
+                // The requester already holds the clipboard open; render
+                // into it without reopening. Always render the unicode
+                // text: the system synthesizes CF_TEXT and friends from
+                // it for requesters that asked for those instead.
+                PASTE_OFFER.with(|offer| {
+                    if let Some(offer) = offer.borrow_mut().as_mut()
+                        && write_clipboard_text(&offer.units).is_ok()
+                    {
+                        offer.rendered = true;
+                    }
+                });
+                0
+            }
+            WM_RENDERALLFORMATS => {
+                // The owner window is going away with the offer still
+                // pending. Materialize it so the clipboard keeps working;
+                // here the clipboard is not open yet.
+                PASTE_OFFER.with(|offer| {
+                    if let Some(offer) = offer.borrow_mut().as_mut()
+                        && !offer.rendered
+                        && open_clipboard(hwnd).is_ok()
+                    {
+                        if write_clipboard_text(&offer.units).is_ok() {
+                            offer.rendered = true;
+                        }
+                        unsafe { CloseClipboard() };
+                    }
+                });
+                0
+            }
+            WM_DESTROYCLIPBOARD => {
+                PASTE_OFFER.with(|offer| {
+                    if let Some(offer) = offer.borrow_mut().as_mut() {
+                        offer.destroyed = true;
+                    }
+                });
+                0
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+        }
+    }
+
+    fn paste_owner_window() -> Result<HWND, DesktopError> {
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(paste_owner_proc),
+                hInstance: GetModuleHandleW(null()),
+                lpszClassName: w!("DeskDive.ClipboardPaste"),
+                ..Default::default()
+            };
+            if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                return Err(backend(io::Error::last_os_error()));
+            }
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.lpszClassName,
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                null_mut(),
+                null_mut(),
+                class.hInstance,
+                null(),
+            );
+            if hwnd.is_null() {
+                return Err(backend(io::Error::last_os_error()));
+            }
+            Ok(hwnd)
+        }
+    }
+
+    fn dispatch_pending() {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// Pump this thread's messages until `deadline`, stopping early when
+    /// `stop` reports true. Sent messages (WM_RENDERFORMAT) are only
+    /// delivered while pumping, so the wait is sliced.
+    fn pump_until(deadline: std::time::Instant, stop: impl Fn() -> bool) {
+        loop {
+            dispatch_pending();
+            if stop() {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let slice = remaining.min(std::time::Duration::from_millis(50));
+            unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    0,
+                    null(),
+                    slice.as_millis().max(1) as u32,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        }
+    }
+
+    fn offer_state() -> (bool, bool) {
+        PASTE_OFFER.with(|offer| {
+            offer
+                .borrow()
+                .as_ref()
+                .map_or((false, true), |offer| (offer.rendered, offer.destroyed))
+        })
+    }
+
+    fn send_paste_chord() -> Result<(), DesktopError> {
+        // Real scan codes and spaced edges, like the named-key path: a
+        // single same-instant batch with scan code 0 gives Chromium a
+        // key event with no DOM code, and some fields ignore it.
+        let layout = unsafe {
+            let thread = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+            GetKeyboardLayout(thread)
+        };
+        let stroke = |vk: u16| {
+            let scan = unsafe { MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC_EX, layout) };
+            (vk, (scan & 0xff) as u16)
+        };
+        let ctrl = stroke(VK_LCONTROL);
+        let v = stroke(u16::from(b'V'));
+        let press = |(vk, scan): (u16, u16), pressed: bool| {
+            send(&[keyboard(
+                vk,
+                scan,
+                if pressed { 0 } else { KEYEVENTF_KEYUP },
+            )])
+        };
+        let result = (|| {
+            press(ctrl, true)?;
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            press(v, true)?;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            press(v, false)?;
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            press(ctrl, false)
+        })();
+        if result.is_err() {
+            // Never leave a modifier held because a later edge failed.
+            let _ = press(v, false);
+            let _ = press(ctrl, false);
+        }
+        result
+    }
+
+    /// Offer `text` on the clipboard, send Ctrl+V, and return only once
+    /// the target has taken the text. Blocking: callers run this off the
+    /// async runtime. On any failure the previous clipboard text is
+    /// restored (unless the clipboard changed again in the meantime) and
+    /// the error is reported instead of a false success.
+    pub(crate) fn paste_text(text: &str) -> Result<(), DesktopError> {
+        let owner = paste_owner_window()?;
+        let result = paste_text_owned(owner, text);
+        // Restore already ran inside; destroying the owner now cannot
+        // strand a pending offer. Clear the offer either way so a later
+        // paste on this thread starts clean.
+        unsafe { DestroyWindow(owner) };
+        PASTE_OFFER.with(|offer| *offer.borrow_mut() = None);
+        result
+    }
+
+    /// (Re-)offer the pending text with delayed rendering. Caller must
+    /// not hold the clipboard. Returns the clipboard sequence number of
+    /// the new offer.
+    fn offer_delayed(owner: HWND) -> Result<u32, DesktopError> {
+        // Reset first: EmptyClipboard notifies the previous owner (us)
+        // with WM_DESTROYCLIPBOARD, which would otherwise mark the fresh
+        // offer destroyed. Flags are reset again after the offer below.
+        PASTE_OFFER.with(|offer| {
+            if let Some(offer) = offer.borrow_mut().as_mut() {
+                offer.rendered = false;
+                offer.destroyed = false;
+            }
+        });
+        open_clipboard(owner)?;
+        let offered = (|| {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(backend(io::Error::last_os_error()));
+            }
+            // Delayed rendering: a NULL handle offers the format without
+            // materializing it. Success also returns NULL, so the error
+            // code is the verdict.
+            unsafe { SetLastError(0) };
+            let handle = unsafe { SetClipboardData(CF_UNICODETEXT.into(), null_mut()) };
+            if handle.is_null() && unsafe { GetLastError() } != 0 {
+                return Err(backend(io::Error::last_os_error()));
+            }
+            exclude_from_clipboard_history();
+            Ok(())
+        })();
+        unsafe { CloseClipboard() };
+        offered?;
+        // Drain the WM_DESTROYCLIPBOARD our own EmptyClipboard queued,
+        // then clear the flags it set: the fresh offer is live.
+        dispatch_pending();
+        PASTE_OFFER.with(|offer| {
+            if let Some(offer) = offer.borrow_mut().as_mut() {
+                offer.rendered = false;
+                offer.destroyed = false;
+            }
+        });
+        Ok(unsafe { GetClipboardSequenceNumber() })
+    }
+
+    fn paste_text_owned(owner: HWND, text: &str) -> Result<(), DesktopError> {
+        open_clipboard(owner)?;
+        let saved = read_clipboard_text();
+        unsafe { CloseClipboard() };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        PASTE_OFFER.with(|offer| {
+            *offer.borrow_mut() = Some(PasteOffer {
+                units: units.clone(),
+                rendered: false,
+                destroyed: false,
+            })
+        });
+        let mut sequence = match offer_delayed(owner) {
+            Ok(sequence) => sequence,
+            Err(error) => {
+                // Do not leave the clipboard emptied by a failed offer.
+                if open_clipboard(owner).is_ok() {
+                    unsafe { EmptyClipboard() };
+                    if let Some(saved) = &saved {
+                        let _ = write_clipboard_text(saved);
+                    }
+                    unsafe { CloseClipboard() };
+                }
+                return Err(error);
+            }
+        };
+        // Restore the previous clipboard text, unless the user copied
+        // something else in the meantime. A monitor that materialized
+        // (and re-set) our offer also bumps the sequence number; when
+        // the clipboard still holds exactly the pasted text, restoring
+        // is still right and keeps the pasted text from leaking into
+        // the user's clipboard. Only read it back once it is known to
+        // be materialized, so the read cannot trigger our own render.
+        let restore = |sequence: u32, materialized: bool| {
+            if unsafe { GetClipboardSequenceNumber() } != sequence {
+                let still_ours = materialized
+                    && open_clipboard(owner).is_ok_and(|()| {
+                        let current = read_clipboard_text();
+                        unsafe { CloseClipboard() };
+                        current.as_deref() == Some(units.as_slice())
+                    });
+                if !still_ours {
+                    return;
+                }
+            }
+            if open_clipboard(owner).is_err() {
+                return;
+            }
+            unsafe { EmptyClipboard() };
+            if let Some(saved) = &saved {
+                let _ = write_clipboard_text(saved);
+            }
+            unsafe { CloseClipboard() };
+        };
+        // Let a clipboard monitor reveal itself before the chord: if it
+        // materializes the offer, re-offer so the target's own render
+        // after Ctrl+V is observable again instead of reporting the
+        // monitor's render as consumption.
+        let mut observable = false;
+        for attempt in 0..=PASTE_REOFFER_ATTEMPTS {
+            if attempt > 0 {
+                match offer_delayed(owner) {
+                    Ok(new_sequence) => sequence = new_sequence,
+                    Err(error) => {
+                        restore(sequence, true);
+                        return Err(error);
+                    }
+                }
+            }
+            pump_until(std::time::Instant::now() + PASTE_MONITOR_SETTLE, || {
+                let (rendered, destroyed) = offer_state();
+                rendered || destroyed
+            });
+            let (rendered, destroyed) = offer_state();
+            if destroyed && !rendered {
+                // Someone else took the clipboard before the chord.
+                restore(sequence, false);
+                return Err(DesktopError::Backend(
+                    "clipboard changed before the paste chord; text was not pasted".into(),
+                ));
+            }
+            if !rendered {
+                observable = true;
+                break;
+            }
+        }
+        if let Err(error) = send_paste_chord() {
+            restore(sequence, !observable);
+            return Err(error);
+        }
+        if !observable {
+            // Every offer was materialized before the chord, so whether
+            // the focused field consumed the paste cannot be observed.
+            // The chord was still sent (the paste usually lands), but
+            // reporting success would be a guess.
+            pump_until(std::time::Instant::now() + PASTE_MATERIALIZED_WAIT, || {
+                offer_state().1
+            });
+            restore(sequence, true);
+            return Err(DesktopError::Backend(
+                "paste consumption could not be verified: another process \
+                 materialized the clipboard before Ctrl+V; the text may or \
+                 may not have been inserted, observe before retrying"
+                    .into(),
+            ));
+        }
+        pump_until(std::time::Instant::now() + PASTE_RENDER_TIMEOUT, || {
+            let (rendered, destroyed) = offer_state();
+            rendered || destroyed
+        });
+        let (rendered, _) = offer_state();
+        if rendered {
+            // Keep serving render requests while the target finishes
+            // inserting; restoring under it would empty the paste.
+            pump_until(std::time::Instant::now() + PASTE_GRACE, || false);
+        }
+        restore(sequence, rendered);
+        if rendered {
+            Ok(())
+        } else {
+            Err(DesktopError::Backend(
+                "paste was not consumed by the focused field".into(),
+            ))
+        }
+    }
+
     fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {
         let mut written = 0;
         for &unit in ch.encode_utf16(&mut [0; 2]).iter() {

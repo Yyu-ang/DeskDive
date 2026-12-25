@@ -29,6 +29,7 @@ verify = { provider = "shared", model = "deepseek-reasoner" }
 
 [control]
 # execution_mode = "standard"  # standard, step_confirm, dry_run, guide
+# require_local_confirmation = true  # false skips the Confirm card for risky actions (Enter/Backspace/Delete etc.) in standard mode; step_confirm, policy, takeover pause and double-Escape still apply
 model_timeout_secs = 60
 action_block_enabled = false
 unknown_text_focus = "block"

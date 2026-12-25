@@ -11,8 +11,13 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    Security::{
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+        TOKEN_QUERY, TokenIntegrityLevel,
+    },
     System::Threading::{
-        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     },
     UI::WindowsAndMessaging::{
         EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetPropW, GetWindowRect,
@@ -94,6 +99,76 @@ fn process_start(pid: u32) -> Option<String> {
         (ok != 0).then(|| {
             ((u64::from(start.dwHighDateTime) << 32) | u64::from(start.dwLowDateTime)).to_string()
         })
+    }
+}
+
+/// Mandatory integrity level (the RID of the token's integrity SID, e.g.
+/// 0x2000 medium, 0x3000 high) of a process, or `None` when it cannot be
+/// read. UIPI silently drops synthetic input aimed at a higher-IL window,
+/// so a mismatch must be reported instead of an action that never landed.
+fn integrity_level(process: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        let mut buffer = vec![0u8; needed as usize];
+        let ok = needed > 0
+            && GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            ) != 0;
+        CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let label = &*(buffer.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+        let count = GetSidSubAuthorityCount(label.Label.Sid);
+        if count.is_null() || *count == 0 {
+            return None;
+        }
+        let rid = GetSidSubAuthority(label.Label.Sid, u32::from(*count) - 1);
+        (!rid.is_null()).then(|| *rid)
+    }
+}
+
+fn process_integrity_level(pid: u32) -> Option<u32> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let level = integrity_level(process);
+    unsafe {
+        CloseHandle(process);
+    }
+    level
+}
+
+/// True only when both levels are known and the foreground process runs
+/// above this process, i.e. SendInput to it would be dropped by UIPI.
+/// Unknown levels never block: the check must not refuse input it cannot
+/// prove would be dropped.
+fn target_elevated(foreground_pid: u32) -> bool {
+    if foreground_pid == std::process::id() {
+        return false;
+    }
+    match (
+        integrity_level(unsafe { GetCurrentProcess() }),
+        process_integrity_level(foreground_pid),
+    ) {
+        (Some(own), Some(target)) => target > own,
+        _ => false,
     }
 }
 
@@ -229,9 +304,11 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
         anchor,
         region: None,
     });
+    let mut hit_pid = None;
     let hit = target.anchor.and_then(|(x, y)| {
         let child = unsafe { WindowFromPoint(POINT { x, y }) };
         let root = unsafe { GetAncestor(child, GA_ROOT) };
+        hit_pid = process_id(root);
         let live = if root == hwnd {
             foreground.clone()
         } else {
@@ -241,6 +318,15 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
     });
     if unsafe { GetForegroundWindow() } != hwnd {
         return CheckResult::Changed;
+    }
+    // UIPI: synthetic input to a higher-integrity window is dropped
+    // silently, so refuse here rather than report it applied. The hit
+    // window matters for pointer input, the foreground for key/text.
+    if foreground.process_id.is_some_and(target_elevated) || hit_pid.is_some_and(target_elevated) {
+        return CheckResult::Blocked(
+            "target window runs at a higher integrity level (elevated); \
+             synthetic input would be dropped by UIPI",
+        );
     }
     let live = SurfaceEvidence {
         foreground: Some(scoped(foreground, &original.foreground)),
@@ -376,6 +462,15 @@ pub(super) async fn focus_window_by_id(id: &str) -> Result<bool, DesktopError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_integrity_level_is_readable_and_never_blocks_itself() {
+        let own = integrity_level(unsafe { GetCurrentProcess() });
+        assert!(own.is_some_and(|level| level >= 0x1000), "own IL: {own:?}");
+        assert!(!target_elevated(std::process::id()));
+        // A pid that cannot be opened must not block input.
+        assert!(!target_elevated(u32::MAX));
+    }
 
     #[test]
     fn parse_hwnd_id_accepts_pointer_hex_and_rejects_zero_or_garbage() {
