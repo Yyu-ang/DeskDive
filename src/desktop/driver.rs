@@ -470,6 +470,9 @@ impl<D: Driver> Action<'_, D> {
             CheckResult::Unavailable => Err(DesktopError::Preflight(
                 crate::control::RefusalCode::PreflightUnavailable,
             )),
+            CheckResult::Blocked(_) => Err(DesktopError::Preflight(
+                crate::control::RefusalCode::TargetElevated,
+            )),
         }
     }
 

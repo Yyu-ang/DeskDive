@@ -54,6 +54,11 @@ pub enum CheckResult {
     Matched,
     Changed,
     Unavailable,
+    /// The target still matches, but the platform will silently drop the
+    /// input (e.g. UIPI: the foreground process runs at a higher integrity
+    /// level than this process). Refuse before dispatch instead of
+    /// reporting an action as applied that never reached the target.
+    Blocked(&'static str),
 }
 
 impl WindowGeometry {

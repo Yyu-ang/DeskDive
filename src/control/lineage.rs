@@ -118,6 +118,7 @@ pub enum RefusalCode {
     ObservationExpired,
     StreamStalled,
     PreflightUnavailable,
+    TargetElevated,
     PolicyDenied,
     PolicyUnavailable,
     SurfaceRevoked,

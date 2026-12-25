@@ -182,6 +182,7 @@ impl RefusalCode {
             Self::EntryEvidenceRequired => "entry_evidence_required",
             Self::ProtectedEntry => "protected_entry",
             Self::PreflightUnavailable => "preflight_unavailable",
+            Self::TargetElevated => "target_elevated",
             Self::InputUnavailable => "input_unavailable",
             Self::AdapterUnavailable => "adapter_unavailable",
             Self::ObservationExpired => "observation_expired",
@@ -403,6 +404,7 @@ impl Work {
             {
                 CheckResult::Changed => return Err(a.refuse(RefusalCode::StaleTarget)),
                 CheckResult::Unavailable => return Err(a.refuse(RefusalCode::PreflightUnavailable)),
+                CheckResult::Blocked(_) => return Err(a.refuse(RefusalCode::TargetElevated)),
                 CheckResult::Matched => {}
             }
         }
