@@ -850,12 +850,22 @@ impl Trajectory {
                     {
                         return Err(ModelError::Protocol("Click interval exceeded".into()).into());
                     }
+                    // Stamp the click index like Primitive::Click does, so
+                    // Windows/macOS recognise sampled presses as one
+                    // multi-click (message times / click state) even when
+                    // hooks or scheduling stretch the real interval. Repeat
+                    // presses skip target preflight: press 1 already
+                    // changed the pinned scene (see Work::apply_edge).
+                    if click {
+                        work.desktop.click_count(self.completed_clicks + 1);
+                    }
                     receipt = work
                         .apply_edge(
                             id,
                             Primitive::Press { button },
                             Some(point),
                             due + EXPIRE_TOLERANCE,
+                            !(click && self.completed_clicks > 0),
                         )
                         .await?;
                     *held = true;
@@ -880,6 +890,7 @@ impl Trajectory {
                     if let MotorGoal::Click { count, .. } = goal {
                         self.completed_clicks += 1;
                         if self.completed_clicks >= *count {
+                            work.desktop.click_count(0);
                             self.receipt = Some(Receipt {
                                 started_at,
                                 ..receipt
@@ -901,6 +912,7 @@ impl Trajectory {
                         },
                         None,
                         due + EXPIRE_TOLERANCE,
+                        true,
                     )
                     .await?;
                 telemetry::record_schedule_drift(

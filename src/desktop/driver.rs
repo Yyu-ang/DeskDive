@@ -701,7 +701,13 @@ impl<D: Driver> Action<'_, D> {
                     self.wait_until(next_press).await?;
                     self.resolve_current(id)?;
                     self.ensure_cursor_at(target)?;
-                    self.preflight().await?;
+                    // Preflight only the first press: the pin describes the
+                    // scene before the gesture, and the first click
+                    // legitimately changes it, so re-checking before press
+                    // 2+ reports stale_target and breaks double-click.
+                    if i == 1 {
+                        self.preflight().await?;
+                    }
                     self.driver.click_count(i);
                     self.set(Held::Button(*button), true)?;
                     let pressed = Instant::now();
@@ -924,6 +930,10 @@ impl<D: Driver> DesktopBackend for D {
 
     fn preflight<'a>(&'a self, target: &'a TargetBinding) -> BoxFuture<'a, CheckResult> {
         self.preflight_target(target)
+    }
+
+    fn click_count(&self, index: u8) {
+        Driver::click_count(self, index);
     }
 
     fn observe(&self, request: CaptureRequest) -> BoxFuture<'_, Result<Observation, DesktopError>> {
@@ -1193,6 +1203,8 @@ mod tests {
     struct RecordedDrag {
         desktop: FakeDesktop,
         events: Arc<Mutex<Vec<ButtonEvent>>>,
+        preflights: Arc<Mutex<usize>>,
+        click_counts: Arc<Mutex<Vec<u8>>>,
     }
 
     impl Driver for RecordedDrag {
@@ -1251,6 +1263,79 @@ mod tests {
         fn caps(&self) -> Capabilities {
             self.desktop.caps()
         }
+        // The scene matches before the gesture and has changed after the
+        // first click (activation/selection), as on a real desktop.
+        fn preflight_target<'a>(
+            &'a self,
+            _target: &'a TargetBinding,
+        ) -> BoxFuture<'a, CheckResult> {
+            let mut calls = self.preflights.lock().unwrap();
+            *calls += 1;
+            let result = if *calls == 1 {
+                CheckResult::Matched
+            } else {
+                CheckResult::Changed
+            };
+            Box::pin(std::future::ready(result))
+        }
+        fn click_count(&self, count: u8) {
+            self.click_counts.lock().unwrap().push(count);
+        }
+    }
+
+    #[tokio::test]
+    async fn double_click_is_not_refused_by_the_scene_change_from_its_first_click() {
+        let driver = RecordedDrag::default();
+        let frame = driver.observe(CaptureRequest::default()).await.unwrap();
+        let binding = <RecordedDrag as DesktopBackend>::binding(&driver).reference;
+        let pin = TargetBinding {
+            observation: ObservationRef {
+                surface_id: binding.surface_id,
+                observation_id: frame.observation_id.try_into().unwrap(),
+            },
+            evidence: SurfaceEvidence {
+                binding,
+                topology_revision: 0,
+                layout_revision: 0,
+                source_revision: 0,
+                foreground: None,
+                geometry: None,
+                hit: None,
+            },
+            anchor: Some((120, 80)),
+        };
+        let click = Primitive::Click {
+            point: NormPoint {
+                x: 120.0 / frame.bounds.width as f64,
+                y: 80.0 / frame.bounds.height as f64,
+            },
+            button: MouseButton::Left,
+            count: 2,
+        };
+        let started = Instant::now();
+        <dyn DesktopBackend>::with_target(
+            pin,
+            started + Duration::from_secs(5),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            driver.apply(frame.observation_id, click, CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+        // One preflight for the whole gesture, both presses delivered at
+        // the same point well inside the system double-click interval,
+        // and the platform click index stamped 1, 2, then cleared.
+        assert_eq!(*driver.preflights.lock().unwrap(), 1);
+        assert_eq!(*driver.click_counts.lock().unwrap(), vec![1, 2, 0]);
+        assert_eq!(
+            *driver.events.lock().unwrap(),
+            vec![
+                ("button", MouseButton::Left, true, None),
+                ("button", MouseButton::Left, false, None),
+                ("button", MouseButton::Left, true, None),
+                ("button", MouseButton::Left, false, None),
+            ]
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
     }
 
     #[tokio::test]

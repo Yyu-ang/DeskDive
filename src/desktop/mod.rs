@@ -297,6 +297,12 @@ pub trait DesktopBackend: Send + Sync {
         self.apply(observation_id, primitive, cancellation_token)
     }
 
+    /// Announce the 1-based index of the next press within a multi-click
+    /// (0 clears it) before sampled Press/Release primitives, so platforms
+    /// that stamp click state or message times (Windows, macOS) recognise
+    /// the gesture as one double-click instead of separate single clicks.
+    /// Primitive::Click sets this internally; sampled trajectories must too.
+    fn click_count(&self, _index: u8) {}
     fn events(&self) -> BoxStream<'static, Result<InputEvent, DesktopError>>;
     /// Presentation hit by this wheel sample, as attested at receipt.
     fn review_scroll_owner(&self, _event: &InputEvent) -> Option<u64> {
