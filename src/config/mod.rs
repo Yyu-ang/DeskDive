@@ -396,6 +396,13 @@ pub struct ControlSettings {
     pub wayland_restore_token: bool,
     pub wayland_input: bool,
     pub execution_mode: ExecutionMode,
+    /// Local confirmation card for risky actions (Enter/Backspace/Delete,
+    /// destructive labels, shell-like text). Defaults to `true`; set to
+    /// `false` only on a machine whose owner accepts unreviewed input.
+    /// Physical takeover pause and double-Escape stop are unaffected, and
+    /// `step_confirm` still confirms every step.
+    #[serde(skip_serializing_if = "confirmation_required")]
+    pub require_local_confirmation: bool,
     pub pacing: ActionPacing,
     pub wake_enabled: bool,
     pub wake_words: Vec<String>,
@@ -415,6 +422,10 @@ pub struct ControlSettings {
 pub const DEFAULT_MAX_HOLD_MS: u16 = 250;
 pub const HARD_MAX_HOLD_MS: u16 = 1_000;
 
+fn confirmation_required(required: &bool) -> bool {
+    *required
+}
+
 fn default_hold_limit(limit: &u16) -> bool {
     *limit == DEFAULT_MAX_HOLD_MS
 }
@@ -430,6 +441,7 @@ impl Default for ControlSettings {
             wayland_restore_token: false,
             wayland_input: false,
             execution_mode: ExecutionMode::default(),
+            require_local_confirmation: true,
             pacing: ActionPacing::default(),
             wake_enabled: false,
             wake_words: Vec::new(),

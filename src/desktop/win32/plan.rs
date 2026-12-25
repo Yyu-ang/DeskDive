@@ -16,6 +16,16 @@ use crate::control::DispatchDisposition;
 #[cfg(any(windows, test))]
 use super::{AppCoverage, MonitorInfo};
 
+/// `KEYEVENTF_UNICODE` packets (VK_PACKET) are mishandled by some Qt and
+/// Chromium text fields, which garble or drop non-ASCII input such as
+/// Chinese. Route any text containing non-ASCII through the clipboard
+/// instead; pure-ASCII text keeps the per-character packet path so
+/// terminals and other paste-hostile fields keep working.
+#[cfg(any(windows, test))]
+pub(super) fn text_needs_clipboard(text: &str) -> bool {
+    !text.is_ascii()
+}
+
 /// Device names can be reassigned when the layout changes. Scope every
 /// name to the same sorted desktop, including scale and work-area changes.
 #[cfg(any(windows, test))]
@@ -596,6 +606,16 @@ pub fn resolve_start_app<'a>(
 mod tests {
     use super::*;
     use crate::desktop::{CoordinateMapper, LogicalPoint, MonitorInfo, Rect};
+
+    #[test]
+    fn non_ascii_text_uses_clipboard_and_ascii_keeps_packets() {
+        assert!(!text_needs_clipboard("hello, world!\n"));
+        assert!(!text_needs_clipboard(""));
+        assert!(text_needs_clipboard("中文输入"));
+        assert!(text_needs_clipboard("mixed 中文 text"));
+        assert!(text_needs_clipboard("café"));
+        assert!(text_needs_clipboard("🌊"));
+    }
 
     #[test]
     fn exact_foreground_wins_even_when_the_shell_won_the_activation_race() {

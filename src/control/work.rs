@@ -55,6 +55,7 @@ pub(super) struct Work {
     pub semantic: Option<Arc<SemanticBinding>>,
     pub policy: Arc<execution::Policy>,
     pub pacing: ActionPacing,
+    pub require_local_confirmation: bool,
     pub post_action: PostAction,
     pub entry: Option<TextEntryEvidence>,
     pub desktop: Arc<dyn DesktopBackend>,

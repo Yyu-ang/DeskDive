@@ -123,6 +123,25 @@ mod tests {
     }
 
     #[test]
+    fn local_confirmation_defaults_on_and_can_be_disabled() {
+        let app = AppConfig::from_toml_str("version = 1").unwrap();
+        assert!(app.control.require_local_confirmation);
+        assert!(
+            !toml::to_string(&app)
+                .unwrap()
+                .contains("require_local_confirmation")
+        );
+        let app =
+            AppConfig::from_toml_str("[control]\nrequire_local_confirmation = false").unwrap();
+        assert!(!app.control.require_local_confirmation);
+        assert_eq!(
+            AppConfig::from_toml_str(&toml::to_string(&app).unwrap()).unwrap(),
+            app
+        );
+        assert!(AppConfig::from_toml_str("[control]\nrequire_local_confirmation = 'no'").is_err());
+    }
+
+    #[test]
     fn extension_settings_round_trip_and_reject_invalid_limits() {
         let app = AppConfig::from_toml_str(
             r#"

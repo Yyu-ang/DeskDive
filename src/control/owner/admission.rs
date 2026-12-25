@@ -109,6 +109,8 @@ impl SafetyAdmission {
         let frame = work.before().await?;
         let pin = work.resolve(update, &frame, frame.bounds).await?;
         if matches!(base, AdmissionDecision::Allow)
+            && (work.require_local_confirmation
+                || work.ctx.execution_mode == ExecutionMode::StepConfirm)
             && matches!(
                 &pin.step,
                 super::ResolvedStep::LaunchApp(id) if gate::shell(id) || gate::destructive(id)
@@ -197,7 +199,16 @@ impl SafetyAdmission {
             work.entry = Some(work.wait(work.desktop.text_entry_evidence()).await?);
         }
         let entry = &work.entry;
-        let floor = if node_review
+        // `require_local_confirmation = false` is an explicit owner opt-out
+        // of the local confirmation card in Standard mode. It does not
+        // weaken `step_confirm` (which is itself a confirmation request),
+        // explicit `[policy]` decisions, protected-entry hard blocks, or
+        // physical takeover / double-Escape stop.
+        let confirmation_opted_out =
+            !work.require_local_confirmation && mode == ExecutionMode::Standard;
+        let floor = if confirmation_opted_out {
+            false
+        } else if node_review
             || mode == ExecutionMode::StepConfirm
             || matches!(
                 entry,
@@ -212,6 +223,10 @@ impl SafetyAdmission {
         } else {
             gate::requires_review(update)
         };
+        if confirmation_opted_out {
+            work.decider_calls_saved += 1;
+            return Ok(AdmissionDecision::Allow);
+        }
         // A decider never receives an opportunity to waive the mandatory floor.
         if !floor {
             let (editable, frame) = match update {

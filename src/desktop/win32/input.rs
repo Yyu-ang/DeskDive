@@ -469,6 +469,167 @@ mod native {
         send(unicode_pairs(ch, &mut [INPUT::default(); 4]))
     }
 
+    // Clipboard paste for non-ASCII text. VK_PACKET (KEYEVENTF_UNICODE)
+    // input is garbled or dropped by some Qt/Chromium fields, while a
+    // CF_UNICODETEXT paste is delivered verbatim. The previous clipboard
+    // text is restored afterwards; non-text clipboard contents (images,
+    // files) cannot be preserved and are replaced.
+    use windows_sys::Win32::{
+        Foundation::GlobalFree,
+        System::{
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+                IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+                SetClipboardData,
+            },
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+            Ole::CF_UNICODETEXT,
+        },
+    };
+
+    fn open_clipboard() -> Result<(), DesktopError> {
+        // Another process may hold the clipboard briefly.
+        for attempt in 0..20 {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                return Ok(());
+            }
+            if attempt + 1 < 20 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        Err(backend(io::Error::last_os_error()))
+    }
+
+    /// Caller must hold the clipboard open.
+    fn read_clipboard_text() -> Option<Vec<u16>> {
+        if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.into()) } == 0 {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT.into()) };
+        if handle.is_null() {
+            return None;
+        }
+        let size = unsafe { GlobalSize(handle) };
+        let ptr = unsafe { GlobalLock(handle) } as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let units = unsafe { std::slice::from_raw_parts(ptr, size / 2) };
+        let end = units
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(units.len());
+        let text = units[..end].to_vec();
+        unsafe { GlobalUnlock(handle) };
+        Some(text)
+    }
+
+    /// Caller must hold the clipboard open and have emptied it. On success
+    /// the system owns the allocation.
+    fn write_clipboard(format: u32, bytes: &[u8]) -> Result<(), DesktopError> {
+        let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) };
+        if handle.is_null() {
+            return Err(backend(io::Error::last_os_error()));
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *mut u8;
+        if ptr.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe { GlobalFree(handle) };
+            return Err(backend(error));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+            GlobalUnlock(handle);
+        }
+        if unsafe { SetClipboardData(format, handle) }.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe { GlobalFree(handle) };
+            return Err(backend(error));
+        }
+        Ok(())
+    }
+
+    fn write_clipboard_text(units: &[u16]) -> Result<(), DesktopError> {
+        let mut bytes = Vec::with_capacity((units.len() + 1) * 2);
+        for unit in units.iter().chain(std::iter::once(&0)) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        write_clipboard(CF_UNICODETEXT.into(), &bytes)
+    }
+
+    /// Keep pasted text out of clipboard history, cloud clipboard, and
+    /// monitor processing. Best effort: unknown formats are ignored.
+    fn exclude_from_clipboard_history() {
+        for name in [
+            "ExcludeClipboardContentFromMonitorProcessing",
+            "CanIncludeInClipboardHistory",
+            "CanUploadToCloudClipboard",
+        ] {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let format = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+            if format != 0 {
+                let _ = write_clipboard(format, &0u32.to_le_bytes());
+            }
+        }
+    }
+
+    /// Restores the previous clipboard text on drop, unless the clipboard
+    /// changed again in the meantime (the user copied something else).
+    pub(crate) struct ClipboardPaste {
+        saved: Option<Vec<u16>>,
+        sequence: u32,
+    }
+
+    impl Drop for ClipboardPaste {
+        fn drop(&mut self) {
+            if unsafe { GetClipboardSequenceNumber() } != self.sequence {
+                return;
+            }
+            if open_clipboard().is_err() {
+                return;
+            }
+            unsafe { EmptyClipboard() };
+            if let Some(saved) = &self.saved {
+                let _ = write_clipboard_text(saved);
+            }
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    pub(crate) fn paste_text(text: &str) -> Result<ClipboardPaste, DesktopError> {
+        open_clipboard()?;
+        let saved = read_clipboard_text();
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let written = (|| {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err(backend(io::Error::last_os_error()));
+            }
+            write_clipboard_text(&units)?;
+            exclude_from_clipboard_history();
+            Ok(())
+        })();
+        if written.is_err() {
+            // Do not leave the clipboard emptied by a failed write.
+            unsafe { EmptyClipboard() };
+            if let Some(saved) = &saved {
+                let _ = write_clipboard_text(saved);
+            }
+        }
+        unsafe { CloseClipboard() };
+        written?;
+        let paste = ClipboardPaste {
+            saved,
+            sequence: unsafe { GetClipboardSequenceNumber() },
+        };
+        send(&[
+            keyboard(VK_CONTROL, 0, 0),
+            keyboard(u16::from(b'V'), 0, 0),
+            keyboard(u16::from(b'V'), 0, KEYEVENTF_KEYUP),
+            keyboard(VK_CONTROL, 0, KEYEVENTF_KEYUP),
+        ])?;
+        Ok(paste)
+    }
+
     fn unicode_pairs(ch: char, inputs: &mut [INPUT; 4]) -> &[INPUT] {
         let mut written = 0;
         for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
